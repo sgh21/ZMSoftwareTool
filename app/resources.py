@@ -14,6 +14,7 @@ from core.runtime_paths import bundle_root
 PROJECT_ROOT = bundle_root()
 RESOURCE_ROOT = PROJECT_ROOT / "resources"
 DISPLAY = json.loads((PROJECT_ROOT / "config/display.json").read_text(encoding="utf-8"))
+REALTIME_MONITOR = json.loads((PROJECT_ROOT / "config/realtime_monitor.json").read_text(encoding="utf-8"))
 
 
 def make_note(text: str) -> QLabel:

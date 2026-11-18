@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import lzma
@@ -16,6 +16,8 @@ from typing import Callable
 import numpy as np
 
 from core.algorithms.realtime_vibration import MAX_PLOT_POINTS, StreamingAntiAliasResampler
+from core.algorithms.realtime_spectrum import SpectrumFrame, SpectrumSettings, StreamingVelocitySpectrum
+from core.services.realtime_telemetry import TelemetrySeries, load_realtime_telemetry
 
 
 WINDOWS = (0.5, 1, 5, 10)
@@ -44,6 +46,7 @@ class VibrationRecording:
     passbands: dict[float, float]
     initial_values: tuple[float, ...]
     peak_ranges: dict[float, list[tuple[float, float]]]
+    telemetry: dict[str, TelemetrySeries] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class ReplayChunk:
     source_count: int
     end_sample: int
     values: dict[float, np.ndarray]
+    spectrum: SpectrumFrame | None = None
 
 
 def _resamplers(sample_rate: float, initial_values=None) -> dict[float, list[StreamingAntiAliasResampler]]:
@@ -102,6 +106,9 @@ def load_vibration_recording(folder: str | Path,
         raise ValueError("采集记录需要一个三通道振动组")
     group = groups[0]
     channels = tuple(str(channel["physical_name"]) for channel in group["channels"])
+    sensor_ids = [channel.get("sensor", {}).get("sensor_id") for channel in group["channels"]]
+    if any(sensor_ids) and sensor_ids != ["ACC1", "ACC2", "ACC3"]:
+        raise ValueError("振动通道顺序需要 ACC1（前轴 Y）、ACC2（前轴 X）、ACC3（台面 Y）")
     sample_rate = float(group["settings"]["sample_rate_hz"])
     if len(channels) != 3 or len(set(channels)) != 3:
         raise ValueError("采集记录需要三个不同的振动通道")
@@ -112,6 +119,8 @@ def load_vibration_recording(folder: str | Path,
         raise ValueError("采集记录中没有振动分片")
     rows.sort(key=lambda row: int(row["sample_start_index"]))
     unit = rows[0]["unit"]
+    if unit != "g":
+        raise ValueError("实时速度频谱需要单位为 g 的原始加速度记录")
     files = {path.name: path for path in folder.rglob("*.npz.xz")}
     segments = []
     for row in rows:
@@ -172,14 +181,16 @@ def load_vibration_recording(folder: str | Path,
     return VibrationRecording(folder, folder.name, duration, sample_rate, unit, total, channels,
                               tuple(segments), ranges,
                               {window: bank[0].output_sample_rate_hz for window, bank in banks.items()},
-                              {window: bank[0].passband_hz for window, bank in banks.items()}, initial_values, peak_ranges)
+                              {window: bank[0].passband_hz for window, bank in banks.items()}, initial_values, peak_ranges,
+                              load_realtime_telemetry(folder, manifest))
 
 
 class VibrationReplay:
     """后台按原频率处理，只向界面交付真实时间已经到达的样本。"""
 
-    def __init__(self, recording: VibrationRecording):
+    def __init__(self, recording: VibrationRecording, spectrum_settings: SpectrumSettings = SpectrumSettings()):
         self.recording = recording
+        self.spectrum = StreamingVelocitySpectrum(recording.sample_rate_hz, spectrum_settings)
         self.samples_consumed = 0
         self.error: Exception | None = None
         self.chunk_samples = max(1, round(recording.sample_rate_hz * 0.02))
@@ -216,7 +227,7 @@ class VibrationReplay:
                                                for channel, resampler in enumerate(bank)])
                               for window, bank in banks.items()}
                     end_sample += raw.shape[1]
-                    chunk = ReplayChunk(raw.shape[1], end_sample, values)
+                    chunk = ReplayChunk(raw.shape[1], end_sample, values, self.spectrum.process(raw))
                     while not self._stop.is_set():
                         try:
                             self._queue.put(chunk, timeout=0.05)

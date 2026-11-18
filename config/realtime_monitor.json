@@ -1,0 +1,9 @@
+{
+  "spectrum": {
+    "window_s": 1.0,
+    "refresh_s": 0.2,
+    "min_hz": 10.0,
+    "max_hz": 900.0
+  },
+  "telemetry_refresh_ms": 200
+}

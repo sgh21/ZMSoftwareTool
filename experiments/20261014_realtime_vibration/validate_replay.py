@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from time import perf_counter
 import numpy as np
 import psutil
 import pyqtgraph as pg
+from PyQt6.QtGui import QFontDatabase
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -30,10 +32,16 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--duration-seconds", type=float)
+    parser.add_argument("--offscreen", action="store_true", help="离屏验证，不打开前台窗口")
     args = parser.parse_args()
     report = args.report_dir.resolve()
     report.mkdir(parents=True, exist_ok=True)
+    if args.offscreen:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = create_application()
+    if args.offscreen and sys.platform == "win32":
+        for name in ("msyh.ttc", "msyhbd.ttc"):
+            QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / name))
     process = psutil.Process()
     paint_times = []
     original_paint = pg.PlotWidget.paintEvent
@@ -55,6 +63,10 @@ def main():
     snapshot_times = [5, 60, 600, 1200]
     max_points = 0
     y_stable = True
+    spectrum_frames = []
+    spectrum_wall_times = []
+    max_queue_size = 0
+    curves_reused = True
     result = {}
     with TemporaryDirectory(prefix="zm_vibration_validation_") as store:
         page = SpindleRotationPage(SpindleMonitoringService(Path(store)))
@@ -64,6 +76,7 @@ def main():
         page.realtime_button.click()
         dialog = page.realtime_dialog
         dialog.resize(1400, 1000)
+        curve_ids = [id(curve) for curve in (*dialog.spectrum_curves.values(), *dialog.trend_curves.values())]
         frame_file = (report / "frames.csv").open("w", newline="", encoding="utf-8")
         writer = csv.DictWriter(frame_file, fieldnames=["wall_s", "source_s", "interval_ms", "update_ms", "lag_ms"])
         writer.writeheader()
@@ -79,6 +92,7 @@ def main():
 
         def observe():
             nonlocal started_at, next_progress, next_memory, fixed_ranges, max_points, y_stable, result
+            nonlocal max_queue_size, curves_reused
             frame = dialog.frame_stats
             if not frame:
                 return
@@ -90,6 +104,12 @@ def main():
                                   "total_samples": dialog.recording.total_samples}), flush=True)
             wall_s = perf_counter() - started_at
             source_s = frame["source_s"]
+            spectrum = dialog.latest_spectrum
+            if spectrum is not None and (not spectrum_frames or spectrum.end_sample != spectrum_frames[-1][0]):
+                spectrum_frames.append((spectrum.end_sample, spectrum.compute_ms))
+                spectrum_wall_times.append(perf_counter())
+            max_queue_size = max(max_queue_size, dialog.replay._queue.qsize())
+            curves_reused &= curve_ids == [id(curve) for curve in (*dialog.spectrum_curves.values(), *dialog.trend_curves.values())]
             for key in metrics:
                 metrics[key].append(frame[key])
             writer.writerow({"wall_s": wall_s, **frame})
@@ -132,6 +152,24 @@ def main():
                           "qt_paint_ms": percentiles(paint_times), "replay_lag_ms": percentiles(metrics["lag_ms"]),
                           "frame_intervals_over_250ms": sum(value > 250 for value in metrics["interval_ms"]),
                           "frames": len(metrics["interval_ms"]), "max_curve_points": max_points,
+                          "offscreen": args.offscreen, "max_queue_chunks": max_queue_size,
+                          "spectrum_window_s": dialog.spectrum_settings.window_s,
+                          "spectrum_refresh_s": dialog.spectrum_settings.refresh_s,
+                          "spectrum_frames": len(spectrum_frames),
+                          "spectrum_compute_ms": percentiles([item[1] for item in spectrum_frames]),
+                          "spectrum_display_interval_ms": percentiles((np.diff(spectrum_wall_times) * 1000).tolist()),
+                          "spectrum_source_intervals_s": np.unique(np.round(np.diff([item[0] for item in spectrum_frames])
+                                                                          / dialog.recording.sample_rate_hz, 6)).tolist(),
+                          "spectrum_frequency_hz": [float(dialog.replay.spectrum.frequency_hz[0]),
+                                                    float(dialog.replay.spectrum.frequency_hz[-1])],
+                          "spectrum_frequency_step_hz": dialog.recording.sample_rate_hz / dialog.replay.spectrum.window_samples,
+                          "telemetry_refresh_ms": dialog.telemetry_refresh_s * 1000,
+                          "telemetry_sources": {key: {"source": item.source, "samples": item.time_s.size,
+                                                      "last_time_s": float(item.time_s[-1]),
+                                                      "nan_count": int(np.isnan(item.values).sum())}
+                                                for key, item in dialog.recording.telemetry.items()},
+                          "final_readings": {key: label.text() for key, label in
+                                             (*dialog.temperature_legends.items(), ("speed", dialog.speed_value))},
                           "y_axis_fixed": y_stable, "fixed_y_ranges": fixed_ranges,
                           "rss_baseline_after_warmup_mb": rss_baseline, "rss_final_mb": memory[-1]["rss_mb"],
                           "rss_peak_mb": max(row["rss_mb"] for row in memory),
@@ -141,8 +179,12 @@ def main():
                           "waveform_height_median": {key: float(np.median([sample[key] for sample in waveform_heights
                                                                           if sample["source_s"] >= 60]))
                                                        for key in dialog.wave_plots} if source_s >= 60 else {}}
-                result["checks"] = {"all_samples_consumed": complete, "fixed_y_axis": y_stable,
+                result["checks"] = {"requested_duration_reached": source_s >= min(requested_s, dialog.recording.duration_s),
+                                    "fixed_y_axis": y_stable,
                                     "bounded_plot_buffers": max_points <= 4096,
+                                    "bounded_replay_queue": max_queue_size <= 50,
+                                    "analysis_curves_reused": curves_reused,
+                                    "spectrum_received": bool(spectrum_frames),
                                     "frame_p99_under_100ms": result["frame_interval_ms"]["p99"] < 100,
                                     "no_frame_gap_over_250ms": not result["frame_intervals_over_250ms"],
                                     "rss_growth_under_64mb": result["rss_growth_after_warmup_mb"] < 64}

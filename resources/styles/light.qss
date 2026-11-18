@@ -106,7 +106,7 @@ QDialog#RealtimeMonitorDialog, QScrollArea#RealtimePlotScroll, QWidget#RealtimeP
     border: none;
 }
 
-QFrame#RealtimeChannelSelection, QFrame[realtimePlot="true"] {
+QFrame[realtimePlot="true"] {
     background: #ffffff;
     border: 1px solid @border@;
     border-radius: 6px;
@@ -267,6 +267,17 @@ QComboBox[robotInput="true"]::down-arrow {
     image: url("@resource_root@/icons/common/chevron-down.svg");
     width: 12px;
     height: 12px;
+}
+
+QComboBox[realtimeWindow="true"] {
+    min-width: 0px;
+    min-height: 18px;
+    padding: 2px 4px;
+    padding-right: 0px;
+}
+
+QComboBox[realtimeWindow="true"]::drop-down {
+    width: 18px;
 }
 
 QFrame#ObservationImage {

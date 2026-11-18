@@ -2,16 +2,19 @@
 
 from time import perf_counter
 
+import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSize, Qt, QThreadPool, QTimer
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLayout, QMessageBox, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsView, QGridLayout, QHBoxLayout,
+    QLabel, QLayout, QMenu, QMessageBox, QScrollArea, QSizePolicy, QToolButton,
+    QVBoxLayout, QWidget, QWidgetAction,
 )
 
-from app.resources import DISPLAY, PROJECT_ROOT, UiScale, fit_dialog, make_button, make_note
+from app.resources import DISPLAY, PROJECT_ROOT, REALTIME_MONITOR, UiScale, fit_dialog, make_button, make_note
 from app.tasks import ServiceTask
+from core.algorithms.realtime_spectrum import SpectrumSettings
 from core.algorithms.realtime_vibration import PlotBuffer
 from core.services.vibration_replay import WINDOWS, VibrationReplay, load_vibration_recording
 
@@ -28,11 +31,12 @@ VIBRATION_TITLES = {"acc2": "前轴X", "acc1": "前轴Y", "acc3": "台面"}
 
 
 class RealtimeTimeAxis(QWidget):
-    """波形框外的公共时间轴，按实际绘图区位置对齐。"""
+    """图框外的公共横轴，按实际绘图区位置对齐。"""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.window_s = 5
+        self.minimum, self.maximum, self.unit = -5, 0, "t/s"
         self.reference_plot = None
         self.reference_widget = None
         self.ui_scale = 1.0
@@ -41,6 +45,10 @@ class RealtimeTimeAxis(QWidget):
 
     def set_window(self, window_s):
         self.window_s = window_s
+        self.set_range(-window_s, 0, "t/s")
+
+    def set_range(self, minimum, maximum, unit):
+        self.minimum, self.maximum, self.unit = minimum, maximum, unit
         self.update()
 
     def paintEvent(self, event):
@@ -52,9 +60,10 @@ class RealtimeTimeAxis(QWidget):
             left = self.mapFromGlobal(plot.viewport().mapToGlobal(plot.mapFromScene(bounds.topLeft()))).x()
             right = self.mapFromGlobal(plot.viewport().mapToGlobal(plot.mapFromScene(bounds.topRight()))).x()
         else:
-            # 尚未接入数据的温度、转速框也为纵轴预留同样的宽度。
+            # 尚未接入数据时也为纵轴预留宽度。
             widget = self.reference_widget
-            bounds = widget.rect().adjusted(round(56 * self.ui_scale) + 1, 0, -1, 0)
+            axis_width = plot.getAxis("left").width() if plot is not None else 56 * self.ui_scale
+            bounds = widget.rect().adjusted(round(axis_width) + 1, 0, -1, 0)
             left = self.mapFromGlobal(widget.mapToGlobal(bounds.topLeft())).x()
             right = self.mapFromGlobal(widget.mapToGlobal(bounds.topRight())).x()
         scale = self.ui_scale
@@ -65,17 +74,24 @@ class RealtimeTimeAxis(QWidget):
         painter.drawLine(left, line_y, right - round(32 * scale), line_y)
         metrics = self.fontMetrics()
         text_y = line_y + round(6 * scale) + metrics.ascent()
-        for index in range(6):
-            value = self.window_s * (index - 5) / 5
-            x = round(left + (value + self.window_s) / self.window_s * (right - left))
+        span = self.maximum - self.minimum
+        if self.unit == "f/Hz":
+            step = 10 ** np.floor(np.log10(span))
+            ticks = np.arange(np.ceil(self.minimum / step) * step, self.maximum + step * .01, step)
+        else:
+            ticks = np.linspace(self.minimum, self.maximum, 7 if self.window_s == 60 else 6)
+        for value in ticks:
+            x = round(left + (value - self.minimum) / span * (right - left))
             painter.drawLine(x, line_y, x, line_y + round(4 * scale))
             painter.setPen(QColor(DISPLAY["colors"]["inactive"]))
             text = f"{value:g}"
-            painter.drawText(x - metrics.horizontalAdvance(text) // 2, text_y, text)
+            text_width = metrics.horizontalAdvance(text)
+            text_left = min(max(0, x - text_width // 2), self.width() - text_width)
+            painter.drawText(text_left, text_y, text)
             painter.setPen(QColor(DISPLAY["colors"]["border"]))
         painter.setPen(QColor(DISPLAY["colors"]["inactive"]))
-        painter.drawText(right - metrics.horizontalAdvance("t/s") - round(5 * scale),
-                         line_y + metrics.ascent() // 2, "t/s")
+        painter.drawText(right - metrics.horizontalAdvance(self.unit) - round(5 * scale),
+                         line_y + metrics.ascent() // 2, self.unit)
 
 
 class RealtimeVibrationPlot(QWidget):
@@ -87,6 +103,8 @@ class RealtimeVibrationPlot(QWidget):
         self.buffer = None
         self.clipped = False
         self.plot = pg.PlotWidget(background="w")
+        # 滚动曲线的包围框会缩小，完整擦除当前视口，避免边缘遗留旧像素。
+        self.plot.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.plot.showGrid(x=True, y=True, alpha=.18)
@@ -163,6 +181,11 @@ class RealtimeMonitorDialog(QDialog):
         self.play_started = 0.0
         self.last_frame_at = 0.0
         self.frame_stats = {}
+        self.spectrum_settings = SpectrumSettings(**REALTIME_MONITOR["spectrum"])
+        self.telemetry_refresh_s = REALTIME_MONITOR["telemetry_refresh_ms"] / 1000
+        self.latest_spectrum = None
+        self.spectrum_limits = {}
+        self.last_telemetry_time = -np.inf
         self.replay_timer = QTimer(self)
         self.replay_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.replay_timer.setInterval(33)
@@ -179,45 +202,31 @@ class RealtimeMonitorDialog(QDialog):
         self.stop_button = make_button("停止", self._stop_replay)
         self.stop_button.setEnabled(False)
         heading.addWidget(self.stop_button)
+        self.channel_button = QToolButton()
+        self.channel_button.setObjectName("SpindleSignalSelect")
+        self.channel_button.setText("显示通道")
+        self.channel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.channel_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.channel_menu = QMenu(self.channel_button)
+        self.channel_menu.setProperty("spindleMenu", True)
+        self.channel_checks = {key: QCheckBox(text) for key, text in CHANNELS}
+        self.waveform_check = QCheckBox("振动波形")
+        self.spectrum_check = QCheckBox("振动频谱")
+        ordered_keys = (*VIBRATION_TITLES, *(key for key, _ in CHANNELS[3:]))
+        checks = [self.channel_checks[key] for key in ordered_keys]
+        for check in (*checks, self.waveform_check, self.spectrum_check):
+            if check is self.waveform_check:
+                self.channel_menu.addSeparator()
+            check.setChecked(True)
+            action = QWidgetAction(self.channel_menu)
+            action.setDefaultWidget(check)
+            self.channel_menu.addAction(action)
+        self.channel_button.setMenu(self.channel_menu)
+        heading.addWidget(self.channel_button)
         heading.addStretch()
         self.replay_status = make_note("数据状态：尚未接入")
         heading.addWidget(self.replay_status)
         body.addLayout(heading)
-
-        selection = QFrame()
-        selection.setObjectName("RealtimeChannelSelection")
-        controls = QVBoxLayout(selection)
-        controls.setContentsMargins(16, 8, 16, 8)
-        controls.setSpacing(6)
-        display_row = QHBoxLayout()
-        label = QLabel("显示通道")
-        label.setProperty("robotSectionTitle", True)
-        display_row.addWidget(label)
-        display_row.addWidget(make_note("显示窗口"))
-        self.window_select = QComboBox()
-        self.window_select.setProperty("robotInput", True)
-        for window in WINDOWS:
-            self.window_select.addItem(f"最近 {window:g} 秒", window)
-        self.window_select.setCurrentIndex(self.window_select.findData(5))
-        self.window_select.currentIndexChanged.connect(self._set_plot_window)
-        display_row.addWidget(self.window_select)
-        display_row.addStretch()
-        self.waveform_check = QCheckBox("振动波形")
-        self.spectrum_check = QCheckBox("振动频谱")
-        for check in (self.waveform_check, self.spectrum_check):
-            check.setChecked(True)
-            display_row.addWidget(check)
-        controls.addLayout(display_row)
-        self.channel_grid = QGridLayout()
-        self.channel_grid.setHorizontalSpacing(24)
-        self.channel_grid.setVerticalSpacing(4)
-        self.channel_checks = {}
-        for key, text in CHANNELS:
-            check = QCheckBox(text)
-            check.setChecked(True)
-            self.channel_checks[key] = check
-        controls.addLayout(self.channel_grid)
-        body.addWidget(selection)
 
         self.plot_scroll = QScrollArea()
         self.plot_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -235,6 +244,8 @@ class RealtimeMonitorDialog(QDialog):
 
         self.plot_frames = {}
         self.wave_plots = {}
+        self.spectrum_plots = {}
+        self.spectrum_curves = {}
         self.plot_messages = {}
         self.plot_contents = {}
         for index, (key, text) in enumerate(CHANNELS[:3]):
@@ -246,18 +257,47 @@ class RealtimeMonitorDialog(QDialog):
                 (DISPLAY["colors"]["action"], DISPLAY["colors"]["axis_y"], DISPLAY["colors"]["axis_z"])[index], frame)
             self.plot_contents[frame].layout().addWidget(self.wave_plots[key], 0, 0)
             self.wave_plots[key].hide()
+            spectrum = self._live_plot(self.plot_frames[f"{key}_spectrum"], "mm/s")
+            self.spectrum_plots[key] = spectrum
+            color = ("action", "axis_y", "axis_z")[index]
+            self.spectrum_curves[key] = spectrum.plot(pen=pg.mkPen(DISPLAY["colors"][color], width=1), antialias=False)
         self.plot_frames["temperature"] = self._placeholder("温度趋势")
         self.plot_frames["speed"] = self._placeholder("主轴转速")
+        self.trend_plots = {key: self._live_plot(self.plot_frames[key], unit)
+                            for key, unit in (("temperature", "℃"), ("speed", "r/min"))}
+        self.trend_curves = {}
+        for key, group, color in (("ntc1", "temperature", "action"), ("rtd1", "temperature", "axis_z"),
+                                  ("speed", "speed", "action")):
+            self.trend_curves[key] = self.trend_plots[group].plot(
+                pen=pg.mkPen(DISPLAY["colors"][color], width=1), connect="finite", antialias=False)
         self.time_axis = RealtimeTimeAxis(self.plot_canvas)
-        self.trend_time_axis = RealtimeTimeAxis(self.plot_canvas)
+        self.frequency_axis = RealtimeTimeAxis(self.plot_canvas)
+        self.frequency_axis.set_range(self.spectrum_settings.min_hz, self.spectrum_settings.max_hz, "f/Hz")
+        self.temperature_time_axis = RealtimeTimeAxis(self.plot_canvas)
+        self.speed_time_axis = RealtimeTimeAxis(self.plot_canvas)
+        self.window_select = self._window_selector("振动", (.5, 1, 5), 1)
+        self.temperature_window_select = self._window_selector("温度", (10, 60, 300), 60)
+        self.speed_window_select = self._window_selector("转速", (10, 60, 300), 60)
+        for axis, selector in ((self.time_axis, self.window_select),
+                               (self.temperature_time_axis, self.temperature_window_select),
+                               (self.speed_time_axis, self.speed_window_select)):
+            axis_layout = QHBoxLayout(axis)
+            axis_layout.setContentsMargins(0, 0, 0, 0)
+            axis_layout.addWidget(selector, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            axis_layout.addStretch()
         self.plot_headers = {}
         for kind, text in (("waveform", "波形"), ("spectrum", "频谱")):
-            label = QLabel(text, self.plot_canvas)
+            header = QWidget(self.plot_canvas)
+            header_layout = QGridLayout(header)
+            header_layout.setContentsMargins(0, 0, 0, 0)
+            label = QLabel(text)
+            label.setObjectName("RealtimeGroupTitle")
             label.setProperty("realtimeHeading", True)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            label.setFixedHeight(24)
-            label.hide()
-            self.plot_headers[kind] = label
+            header_layout.addWidget(label, 0, 0)
+            header.setFixedHeight(24)
+            header.hide()
+            self.plot_headers[kind] = header
         legend = QWidget()
         legend_layout = QHBoxLayout(legend)
         legend_layout.setContentsMargins(0, 0, 0, 0)
@@ -270,6 +310,11 @@ class RealtimeMonitorDialog(QDialog):
             self.temperature_legends[key] = label
         self.plot_contents[self.plot_frames["temperature"]].layout().addWidget(
             legend, 0, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        self.speed_value = QLabel("— r/min")
+        self.speed_value.setProperty("realtimeLegend", True)
+        self.speed_value.hide()
+        self.plot_contents[self.plot_frames["speed"]].layout().addWidget(
+            self.speed_value, 0, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         self.empty_state = make_note("请选择要显示的通道或振动图表类型")
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_state.setParent(self.plot_canvas)
@@ -286,7 +331,42 @@ class RealtimeMonitorDialog(QDialog):
         for check in (*self.channel_checks.values(), self.waveform_check, self.spectrum_check):
             check.toggled.connect(self._rebuild_layout)
         self.plot_scroll.viewport().installEventFilter(self)
+        for selector in (self.window_select, self.temperature_window_select, self.speed_window_select):
+            selector.currentIndexChanged.connect(self._set_plot_window)
+        self._set_plot_window()
         self._rebuild_layout()
+
+    def _window_selector(self, title, windows, default):
+        selector = QComboBox()
+        selector.setProperty("robotInput", True)
+        selector.setProperty("realtimeWindow", True)
+        selector.setFixedWidth(80)
+        selector.setToolTip(f"{title}显示窗口")
+        selector.setAccessibleName(f"{title}显示窗口")
+        for window in windows:
+            selector.addItem(f"{window:g} 秒", window)
+        selector.setCurrentIndex(selector.findData(default))
+        return selector
+
+    def _live_plot(self, frame, unit):
+        plot = pg.PlotWidget(background="w")
+        plot.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        plot.showGrid(x=True, y=True, alpha=.18)
+        plot.setMouseEnabled(x=False, y=False)
+        plot.setMenuEnabled(False)
+        plot.hideButtons()
+        plot.enableAutoRange(x=False, y=False)
+        for axis in ("left", "bottom"):
+            plot.getAxis(axis).setTextPen(DISPLAY["colors"]["inactive"])
+            plot.getAxis(axis).setPen(DISPLAY["colors"]["border"])
+            plot.getAxis(axis).enableAutoSIPrefix(False)
+        plot.setLabel("left", units=unit, color=DISPLAY["colors"]["inactive"])
+        plot.getAxis("bottom").setStyle(showValues=False)
+        plot.getAxis("bottom").setHeight(0)
+        self.plot_contents[frame].layout().addWidget(plot, 0, 0)
+        plot.hide()
+        return plot
 
     def _placeholder(self, title):
         frame = QFrame(self.plot_canvas)
@@ -335,6 +415,15 @@ class RealtimeMonitorDialog(QDialog):
 
     def load_recording(self, folder):
         self._stop_replay()
+        self.latest_spectrum = None
+        self.spectrum_limits.clear()
+        for curve in (*self.spectrum_curves.values(), *self.trend_curves.values()):
+            curve.setData([], [])
+        for key, plot in self.spectrum_plots.items():
+            plot.hide()
+            message = self.plot_messages[self.plot_frames[f"{key}_spectrum"]]
+            message.setText("准备频谱数据")
+            message.show()
         self.replay_state = "loading"
         self.simulate_button.setEnabled(False)
         self.stop_button.setEnabled(False)
@@ -348,14 +437,33 @@ class RealtimeMonitorDialog(QDialog):
     def _recording_ready(self, recording):
         self.load_task = None
         self.recording = recording
+        try:
+            self.replay = VibrationReplay(recording, self.spectrum_settings)
+        except ValueError as error:
+            self._replay_failed(str(error))
+            return
         window_s = self.window_select.currentData()
         for channel, (key, _) in enumerate(CHANNELS[:3]):
             frame = self.plot_frames[f"{key}_waveform"]
             self.plot_messages[frame].hide()
             self.wave_plots[key].configure(recording, channel, window_s)
             self.wave_plots[key].show()
+            spectrum = self.spectrum_plots[key]
+            frequency = self.replay.spectrum.frequency_hz
+            spectrum.setXRange(float(frequency[0]), float(frequency[-1]), padding=0)
+            spectrum.setYRange(0, 1, padding=0)
+            spectrum.setToolTip(
+                f"速度单边峰值幅值 · mm/s\nHann 窗 {self.spectrum_settings.window_s:g} s；"
+                f"每 {self.spectrum_settings.refresh_s * 1000:g} ms 更新；"
+                f"频点间隔 {recording.sample_rate_hz / self.replay.spectrum.window_samples:g} Hz")
+            spectrum.show()
+            message = self.plot_messages[self.plot_frames[f"{key}_spectrum"]]
+            message.setText("等待完整频谱窗口")
+            message.show()
+            message.raise_()
+        self.frequency_axis.set_range(float(frequency[0]), float(frequency[-1]), "f/Hz")
+        self._configure_telemetry()
         self._set_plot_window()
-        self.replay = VibrationReplay(recording)
         self.replay.start()
         self.elapsed_before_pause = 0.0
         self.play_started = self.last_frame_at = perf_counter()
@@ -370,7 +478,6 @@ class RealtimeMonitorDialog(QDialog):
     def _set_plot_window(self):
         window_s = self.window_select.currentData()
         self.time_axis.set_window(window_s)
-        self.trend_time_axis.set_window(window_s)
         for key, text in CHANNELS[:3]:
             plot = self.wave_plots[key]
             plot.set_window(window_s)
@@ -380,6 +487,85 @@ class RealtimeMonitorDialog(QDialog):
                                  f"原始 {self.recording.sample_rate_hz:g} Hz；显示 {self.recording.display_rates[window_s]:g} Hz；"
                                  f"显示带宽 ≤ {self.recording.passbands[window_s]:g} Hz。纵轴按实测常规幅值固定；"
                                  "超出范围的峰值明确标记，数据和原始采样率保留。")
+        for key, selector, axis in (("temperature", self.temperature_window_select, self.temperature_time_axis),
+                                    ("speed", self.speed_window_select, self.speed_time_axis)):
+            duration = selector.currentData()
+            self.trend_plots[key].setXRange(-duration, 0, padding=0)
+            axis.set_window(duration)
+        self._refresh_telemetry(force=True)
+
+    def _configure_telemetry(self):
+        for key, members in (("temperature", ("ntc1", "rtd1")), ("speed", ("speed",))):
+            plot = self.trend_plots[key]
+            series = [self.recording.telemetry[name] for name in members if name in self.recording.telemetry]
+            plot.setVisible(bool(series))
+            message = self.plot_messages[self.plot_frames[key]]
+            message.setText("该记录没有实测温度数据" if key == "temperature" else "该记录没有实测转速数据")
+            message.setVisible(not series)
+            values = np.concatenate([item.values[np.isfinite(item.values)] for item in series]) if series else np.array([])
+            if values.size:
+                lower, upper = float(values.min()), float(values.max())
+                if key == "temperature":
+                    center = (lower + upper) / 2
+                    span = max(5, upper - lower + 1)
+                    limits = (np.floor(center - span / 2), np.ceil(center + span / 2))
+                else:
+                    limits = (min(0, lower * 1.1), max(100, upper * 1.1))
+                plot.setYRange(*limits, padding=0)
+            else:
+                plot.setYRange(0, 50 if key == "temperature" else 100, padding=0)
+        self.speed_value.show()
+        self.last_telemetry_time = -np.inf
+
+    def _refresh_telemetry(self, force=False):
+        if self.recording is None or self.replay is None:
+            return
+        now = self.replay.samples_consumed / self.recording.sample_rate_hz + self.recording.segments[0].time_start_s
+        if not force and now - self.last_telemetry_time < self.telemetry_refresh_s:
+            return
+        self.last_telemetry_time = now
+        for key, title in CHANNELS[3:]:
+            curve = self.trend_curves[key]
+            curve.setVisible(self.channel_checks[key].isChecked())
+            series = self.recording.telemetry.get(key)
+            value = np.nan
+            if series is not None:
+                selector = self.speed_window_select if key == "speed" else self.temperature_window_select
+                window_s = selector.currentData()
+                stop = series.time_s.searchsorted(now, side="right")
+                start = series.time_s.searchsorted(now - window_s)
+                curve.setData(series.time_s[start:stop] - now, series.values[start:stop])
+                if stop and now - series.time_s[stop - 1] <= series.stale_after_s:
+                    value = series.values[stop - 1]
+            else:
+                curve.setData([], [])
+            if key == "speed":
+                text = f"{value:.1f}" if np.isfinite(value) else "—"
+                label = self.speed_value
+                label.setText(f"{text} r/min")
+            else:
+                text = f"{value:.2f}" if np.isfinite(value) else "—"
+                label = self.temperature_legends[key]
+                color = DISPLAY["colors"]["action" if key == "ntc1" else "axis_z"]
+                label.setText(f'<span style="color:{color}">━━</span> {title} · {text} ℃')
+            label.setToolTip((series.source if series is not None else "记录中无此实测通道")
+                             + ("" if np.isfinite(value) else "\n当前无有效读数或已超过采样等待时间"))
+
+    def _refresh_spectrum(self):
+        if self.latest_spectrum is None:
+            return
+        for channel, key in enumerate(self.wave_plots):
+            plot = self.spectrum_plots[key]
+            if not plot.isVisible():
+                continue
+            amplitude = self.latest_spectrum.amplitude_mm_s[channel]
+            self.spectrum_curves[key].setData(self.replay.spectrum.frequency_hz, amplitude)
+            peak = float(amplitude.max())
+            if key not in self.spectrum_limits or peak > self.spectrum_limits[key]:
+                # 仅峰值越界时扩大，避免逐帧自动缩放；新记录重新确定范围。
+                self.spectrum_limits[key] = max(peak * 1.2, .001)
+                plot.setYRange(0, self.spectrum_limits[key], padding=0)
+            self.plot_messages[self.plot_frames[f"{key}_spectrum"]].hide()
 
     def replay_elapsed_s(self):
         return self.elapsed_before_pause + (perf_counter() - self.play_started if self.replay_state == "playing" else 0.0)
@@ -392,13 +578,20 @@ class RealtimeMonitorDialog(QDialog):
         except Exception as error:
             self._replay_failed(str(error))
             return
+        spectrum = None
         for chunk in chunks:
             for channel, (key, _) in enumerate(CHANNELS[:3]):
                 self.wave_plots[key].append(chunk.values, channel)
+            if chunk.spectrum is not None:
+                spectrum = chunk.spectrum
         if chunks:
             for plot in self.wave_plots.values():
                 if plot.isVisible():
                     plot.refresh()
+        if spectrum is not None:
+            self.latest_spectrum = spectrum
+            self._refresh_spectrum()
+        self._refresh_telemetry()
         source_s = self.replay.samples_consumed / self.recording.sample_rate_hz
         self.frame_stats = {"interval_ms": (started - self.last_frame_at) * 1000,
                             "update_ms": (perf_counter() - started) * 1000,
@@ -446,16 +639,6 @@ class RealtimeMonitorDialog(QDialog):
 
     def _rebuild_layout(self):
         self.two_columns = self.plot_scroll.viewport().width() >= round(800 * self.ui_scale)
-        selection_columns = 3 if self.two_columns else 2
-        while self.channel_grid.count():
-            self.channel_grid.takeAt(0)
-        ordered_keys = (*VIBRATION_TITLES, *(key for key, _ in CHANNELS[3:]))
-        for index, key in enumerate(ordered_keys):
-            check = self.channel_checks[key]
-            self.channel_grid.addWidget(check, index // selection_columns, index % selection_columns)
-        for column in range(3):
-            self.channel_grid.setColumnStretch(column, int(column < selection_columns))
-
         while self.plot_grid.count():
             self.plot_grid.takeAt(0).widget().hide()
         for row in range(self.plot_grid.rowCount()):
@@ -470,29 +653,29 @@ class RealtimeMonitorDialog(QDialog):
         if selected and "waveform" in kinds:
             self.time_axis.reference_plot = self.wave_plots[selected[-1]].plot
             self.time_axis.reference_widget = self.plot_contents[self.plot_frames[f"{selected[-1]}_waveform"]]
+        if selected and "spectrum" in kinds:
+            self.frequency_axis.reference_plot = self.spectrum_plots[selected[-1]]
+            self.frequency_axis.reference_widget = self.plot_contents[self.plot_frames[f"{selected[-1]}_spectrum"]]
         if selected and kinds:
             if self.two_columns and len(kinds) == 2:
                 rows.append([self.plot_headers[kind] for kind in kinds])
                 rows.extend([self.plot_frames[f"{key}_{kind}"] for kind in kinds] for key in selected)
-                rows.append([self.time_axis])
+                rows.append([self.time_axis, self.frequency_axis])
             else:
                 for kind in kinds:
                     rows.append([self.plot_headers[kind]])
                     rows.extend([self.plot_frames[f"{key}_{kind}"]] for key in selected)
-                    if kind == "waveform":
-                        rows.append([self.time_axis])
+                    rows.append([self.time_axis if kind == "waveform" else self.frequency_axis])
         for key, label in self.temperature_legends.items():
             label.setVisible(self.channel_checks[key].isChecked())
-        trend_keys = []
-        if any(self.channel_checks[key].isChecked() for key, _ in CHANNELS[3:5]):
-            rows.append([self.plot_frames["temperature"]])
-            trend_keys.append("temperature")
-        if self.channel_checks["speed"].isChecked():
-            rows.append([self.plot_frames["speed"]])
-            trend_keys.append("speed")
-        if trend_keys:
-            self.trend_time_axis.reference_widget = self.plot_contents[self.plot_frames[trend_keys[-1]]]
-            rows.append([self.trend_time_axis])
+        for key, selected, axis in (
+                ("temperature", any(self.channel_checks[key].isChecked() for key, _ in CHANNELS[3:5]),
+                 self.temperature_time_axis),
+                ("speed", self.channel_checks["speed"].isChecked(), self.speed_time_axis)):
+            if selected:
+                axis.reference_widget = self.plot_contents[self.plot_frames[key]]
+                axis.reference_plot = self.trend_plots[key]
+                rows.extend(([self.plot_frames[key]], [axis]))
         graph_frames = set(self.plot_frames.values())
         for row, plots in enumerate(rows or [[self.empty_state]]):
             for column, plot in enumerate(plots):
@@ -503,7 +686,12 @@ class RealtimeMonitorDialog(QDialog):
             wave.plot.getAxis("left").setWidth(round(56 * self.ui_scale))
             if wave.isVisible() and wave.buffer is not None:
                 wave.refresh()
-        for axis in (self.time_axis, self.trend_time_axis):
+        for plot in (*self.spectrum_plots.values(), *self.trend_plots.values()):
+            plot.getAxis("left").setWidth(round(80 * self.ui_scale))
+        if self.replay is not None:
+            self._refresh_spectrum()
+            self._refresh_telemetry(force=True)
+        for axis in (self.time_axis, self.frequency_axis, self.temperature_time_axis, self.speed_time_axis):
             axis.ui_scale = self.ui_scale
             axis.update()
 

@@ -101,3 +101,14 @@ def test_bad_source_is_rejected_before_playback(tmp_path, change):
         path.write_text(text.replace("acceleration,1000,1000", "acceleration,1001,1000"), encoding="utf-8")
     with pytest.raises(ValueError):
         load_vibration_recording(folder)
+
+
+def test_rejects_reordered_sensor_ids_instead_of_mislabeling_channels(tmp_path):
+    folder = make_run_folder(tmp_path, sample_rate=1000, counts=(1000,))
+    path = folder / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for channel, sensor_id in zip(manifest["configuration"]["groups"][0]["channels"], ("ACC2", "ACC1", "ACC3")):
+        channel["sensor"] = {"sensor_id": sensor_id}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="振动通道顺序"):
+        load_vibration_recording(folder)

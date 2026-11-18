@@ -7,10 +7,11 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QStyle, QStyleOptionComboBox
 
 from app.dialogs import realtime_monitor_dialog
 from app.pages.spindle_rotation_page import SpindleRotationPage
+from app.resources import load_stylesheet
 from core.services.spindle_monitoring_service import SpindleMonitoringService
 from tests.test_vibration_replay import make_run_folder
 
@@ -138,8 +139,11 @@ def test_pause_close_resume_and_stop_control_the_same_replay(monitor, tmp_path):
 
 def test_window_switches_preserve_samples_and_use_fixed_measured_ranges(monitor, tmp_path):
     _, dialog = monitor
-    assert [dialog.window_select.itemData(index) for index in range(dialog.window_select.count())] == [0.5, 1, 5, 10]
-    assert dialog.window_select.currentData() == 5
+    assert [dialog.window_select.itemData(index) for index in range(dialog.window_select.count())] == [0.5, 1, 5]
+    assert dialog.window_select.currentData() == 1
+    for selector in (dialog.temperature_window_select, dialog.speed_window_select):
+        assert [selector.itemData(index) for index in range(selector.count())] == [10, 60, 300]
+        assert selector.currentData() == 60
     load_short_recording(dialog, tmp_path)
     QTest.qWait(1100)
     dialog.simulate_button.click()
@@ -147,11 +151,13 @@ def test_window_switches_preserve_samples_and_use_fixed_measured_ranges(monitor,
               for key, plot in dialog.wave_plots.items()}
     assert all(count > 0 for channel in counts.values() for count in channel.values())
 
-    for window in (10, 1, 0.5, 5):
+    for window in (5, 1, 0.5, 5):
         dialog.window_select.setCurrentIndex(dialog.window_select.findData(window))
         QTest.qWait(30)
         assert dialog.time_axis.window_s == window
-        assert dialog.trend_time_axis.window_s == window
+        assert dialog.temperature_time_axis.window_s == 60
+        assert dialog.speed_time_axis.window_s == 60
+        assert all(plot.viewRange()[0] == pytest.approx((-60, 0)) for plot in dialog.trend_plots.values())
         assert dialog.time_axis.reference_plot.viewRange()[0] == pytest.approx((-window, 0))
         for channel, (key, plot) in enumerate(dialog.wave_plots.items()):
             x_range, y_range = plot.plot.viewRange()
@@ -188,6 +194,8 @@ def test_loaded_plots_fit_and_reselected_channel_shows_current_samples(monitor, 
         drawing_heights = [plot.plot.getViewBox().height() for plot in dialog.wave_plots.values()]
         assert max(frame_heights) - min(frame_heights) <= 1
         assert max(drawing_heights) - min(drawing_heights) <= 1
+        spectrum_heights = [plot.getViewBox().height() for plot in dialog.spectrum_plots.values()]
+        assert max(spectrum_heights) - min(spectrum_heights) <= 1
         for key, plot in dialog.wave_plots.items():
             axis = plot.plot.getAxis("bottom")
             assert not axis.style["showValues"] and not axis.label.isVisible()
@@ -195,6 +203,14 @@ def test_loaded_plots_fit_and_reselected_channel_shows_current_samples(monitor, 
             assert not dialog.time_axis.geometry().intersects(frame.geometry())
             assert dialog.time_axis.geometry().top() > frame.geometry().bottom()
         assert dialog.time_axis.reference_plot is dialog.wave_plots["acc3"].plot
+        for key, plot in dialog.spectrum_plots.items():
+            axis = plot.getAxis("bottom")
+            assert not axis.style["showValues"] and not axis.label.isVisible()
+            assert axis.height() == 0
+            frame = dialog.plot_frames[f"{key}_spectrum"]
+            assert not dialog.frequency_axis.geometry().intersects(frame.geometry())
+            assert dialog.frequency_axis.geometry().top() > frame.geometry().bottom()
+        assert dialog.frequency_axis.reference_plot is dialog.spectrum_plots["acc3"]
     dialog.resize(1400, 1000)
     QTest.qWait(30)
 
@@ -223,11 +239,53 @@ def test_loaded_plots_fit_and_reselected_channel_shows_current_samples(monitor, 
     dialog.channel_checks["acc3"].setChecked(False)
     QTest.qWait(30)
     assert dialog.time_axis.reference_plot is dialog.wave_plots["acc1"].plot
-    assert dialog.plot_grid.getItemPosition(dialog.plot_grid.indexOf(dialog.time_axis)) == (3, 0, 1, 2)
+    assert dialog.plot_grid.getItemPosition(dialog.plot_grid.indexOf(dialog.time_axis)) == (3, 0, 1, 1)
+    assert dialog.frequency_axis.reference_plot is dialog.spectrum_plots["acc1"]
     dialog.channel_checks["acc2"].setChecked(False)
     QTest.qWait(30)
     assert dialog.time_axis.reference_plot is dialog.wave_plots["acc1"].plot
-    assert dialog.plot_grid.getItemPosition(dialog.plot_grid.indexOf(dialog.time_axis)) == (2, 0, 1, 2)
+    assert dialog.plot_grid.getItemPosition(dialog.plot_grid.indexOf(dialog.time_axis)) == (2, 0, 1, 1)
     dialog.waveform_check.setChecked(False)
     QTest.qWait(30)
     assert dialog.time_axis.isHidden() and dialog.plot_grid.indexOf(dialog.time_axis) == -1
+
+
+def test_window_selectors_align_below_plots_and_leave_ticks_clear_at_every_scale(monitor, tmp_path):
+    _, dialog = monitor
+    load_short_recording(dialog, tmp_path)
+    dialog.simulate_button.click()
+    selectors = (dialog.window_select, dialog.temperature_window_select, dialog.speed_window_select)
+    app = QApplication.instance()
+    previous_style = app.styleSheet()
+    try:
+        for scale in (.75, 2, 1):
+            app.setStyleSheet(load_stylesheet(scale))
+            dialog.sync_scale(scale)
+            dialog.resize(round(1120 * scale), round(750 * scale))
+            QTest.qWait(30)
+            for selector in selectors:
+                assert selector.isVisible()
+                assert selector.width() == round(80 * scale)
+                assert selector.height() <= selector.parentWidget().height()
+                for index in range(selector.count()):
+                    selector.setCurrentIndex(index)
+                    option = QStyleOptionComboBox()
+                    selector.initStyleOption(option)
+                    text_rect = selector.style().subControlRect(
+                        QStyle.ComplexControl.CC_ComboBox, option,
+                        QStyle.SubControl.SC_ComboBoxEditField, selector)
+                    assert selector.fontMetrics().horizontalAdvance(selector.currentText()) <= text_rect.width(), (
+                        scale, selector.currentText(), text_rect.width())
+                    assert selector.fontMetrics().height() <= text_rect.height()
+            assert len({selector.mapTo(dialog.plot_canvas, selector.rect().topLeft()).x() for selector in selectors}) == 1
+            for selector, axis in ((dialog.window_select, dialog.time_axis),
+                                   (dialog.temperature_window_select, dialog.temperature_time_axis),
+                                   (dialog.speed_window_select, dialog.speed_time_axis)):
+                assert selector.parentWidget() is axis
+                assert selector.geometry().left() == 0
+                plot = axis.reference_plot
+                bounds = plot.getViewBox().sceneBoundingRect()
+                left = axis.mapFromGlobal(plot.viewport().mapToGlobal(plot.mapFromScene(bounds.topLeft()))).x()
+                assert selector.geometry().right() < left
+    finally:
+        app.setStyleSheet(previous_style)
