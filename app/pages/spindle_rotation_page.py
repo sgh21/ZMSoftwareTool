@@ -11,12 +11,13 @@ from PyQt6.QtGui import QActionGroup, QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QMessageBox,
-    QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QSpinBox,
+    QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
     QStyle, QStyledItemDelegate, QStyleOptionComboBox, QStyleOptionViewItem, QStylePainter,
     QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from app.resources import DISPLAY, fit_dialog, load_icon, make_button, make_note, set_status_light
+from app.spindle_band_widgets import ALARM_STATES, BandTable, FaultPanel, diagnosis_caption
 from app.tasks import ServiceTask
 from app.dialogs.realtime_monitor_dialog import RealtimeMonitorDialog
 from core.algorithms.spindle_monitoring import COMPATIBILITY_SCORE_KINDS, NORMAL_SCORE_FLOOR, SCORE_KIND
@@ -192,6 +193,7 @@ class SpindleRotationPage(QScrollArea):
         metrics = QHBoxLayout()
         metrics.setSpacing(12)
         self.result_values = {}
+        self.band_focus = None
         for key, title, unit in (
             ("analysis", "振动正常相容度", ""),
             ("network", "网络正常相容度", ""),
@@ -214,6 +216,14 @@ class SpindleRotationPage(QScrollArea):
             note.setAlignment(Qt.AlignmentFlag.AlignCenter)
             for widget in (label, value, note):
                 content.addWidget(widget)
+            if key == "current":
+                self.metric_title, self.metric_note = label, note
+                self.band_value = QLabel("—")
+                self.band_value.setObjectName("SpindleBandValue")
+                self.band_value.setWordWrap(True)
+                self.band_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                content.insertWidget(2, self.band_value)
+                self.band_value.hide()
             metrics.addWidget(metric, 1)
         self.result_values["analysis"].setToolTip("径向速度 RMS 的双侧正常相容度；越接近正常参考均值越高，正常范围内不低于 0.9。")
         self.result_values["network"].setToolTip("采集级重建误差 P95 的双侧正常相容度；偏大或偏小均降低。不是设备正常的后验概率。")
@@ -223,6 +233,13 @@ class SpindleRotationPage(QScrollArea):
         context = QHBoxLayout()
         self.result_context = make_note("")
         context.addWidget(self.result_context, 1)
+        self.band_mode_button = QToolButton()
+        self.band_mode_button.setAutoRaise(True)
+        self.band_mode_button.setCheckable(True)
+        self.band_mode_button.setText("详细分析")
+        self.band_mode_button.toggled.connect(self._update_band_panels)
+        self.band_mode_button.hide()
+        context.addWidget(self.band_mode_button)
         self.latest_button = self._button("返回最新评价", self._show_latest, True)
         self.latest_button.setVisible(False)
         context.addWidget(self.latest_button)
@@ -248,6 +265,9 @@ class SpindleRotationPage(QScrollArea):
         grid = QGridLayout()
         grid.setSpacing(14)
         self.plots, self.plot_titles = {}, {}
+        self.band_panels = {}
+        self.band_table, self.fault_panel = BandTable(), FaultPanel()
+        self.band_table.selected.connect(self._focus_band)
         for index, (key, title) in enumerate((
             ("waveform", "采集信号"), ("spectrum", "振动频谱"),
             ("energy", "倍频能量占比"), ("distribution", "网络辅助评估"),
@@ -265,10 +285,24 @@ class SpindleRotationPage(QScrollArea):
             row.addStretch()
             if key == "waveform":
                 row.addWidget(self.signal_button)
+            elif key == "spectrum":
+                self.full_spectrum_button = QToolButton()
+                self.full_spectrum_button.setAutoRaise(True)
+                self.full_spectrum_button.setText("全频")
+                self.full_spectrum_button.clicked.connect(self._clear_band_focus)
+                self.full_spectrum_button.hide()
+                row.addWidget(self.full_spectrum_button)
             layout.addLayout(row)
             plot = SpindlePlot(fill=key == "distribution")
             self.plots[key] = plot
-            layout.addWidget(plot, 1)
+            if key in ("energy", "distribution"):
+                stack = QStackedWidget()
+                stack.addWidget(plot)
+                stack.addWidget(self.band_table if key == "energy" else self.fault_panel)
+                self.band_panels[key] = stack
+                layout.addWidget(stack, 1)
+            else:
+                layout.addWidget(plot, 1)
             grid.addWidget(area, index // 2, index % 2)
         for index in range(2):
             grid.setColumnStretch(index, 1)
@@ -332,7 +366,12 @@ class SpindleRotationPage(QScrollArea):
         self.workflow_hint = make_note("")
         training.addWidget(self.workflow_hint)
         thresholds = self._section(body, "判定阈值", "thresholds")
-        thresholds.addWidget(self._button("阈值设置", self._show_thresholds))
+        row = QHBoxLayout()
+        row.addWidget(self._button("阈值设置", self._show_thresholds))
+        self.band_reference_button = self._button("频带基线", self._build_band_reference)
+        self.band_reference_button.setToolTip("用同工况、已人工标为正常的宽带采集建立基线，至少需要 3 次。")
+        row.addWidget(self.band_reference_button)
+        thresholds.addLayout(row)
         log_area = QFrame()
         log_area.setObjectName("SpindleLogArea")
         log_layout = QVBoxLayout(log_area)
@@ -379,7 +418,8 @@ class SpindleRotationPage(QScrollArea):
 
     def _show_realtime_monitor(self):
         if self.realtime_dialog is None:
-            self.realtime_dialog = RealtimeMonitorDialog(self)
+            self.realtime_dialog = RealtimeMonitorDialog(self, band_analyzer=self.service.band_analyzer,
+                                                         band_reference_for=self.service.replay_band_reference)
         self.realtime_dialog.sync_scale(self.window().ui_scale)
         if self.realtime_dialog.isMinimized():
             self.realtime_dialog.setWindowState(self.realtime_dialog.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -700,6 +740,7 @@ class SpindleRotationPage(QScrollArea):
     def _selection_changed(self):
         run_id = self.run_select.currentData()
         run = self.service.runs.get(run_id)
+        self.band_reference_button.setEnabled(self.task is None and bool(run and run.get("diagnostic_wideband")))
         self.label_select.blockSignals(True)
         self.label_select.setCurrentIndex(self.label_select.findData(run["manual_label"] if run else "unconfirmed"))
         self.label_select.blockSignals(False)
@@ -721,7 +762,8 @@ class SpindleRotationPage(QScrollArea):
         if (not run_id or self.model_select.currentData() is not None
                 or not self.uses_current_thresholds or self.task is not None):
             return
-        if (self.service.latest_result(run_id) or {}).get("score_kind") == SCORE_KIND:
+        result = self.service.latest_result(run_id) or {}
+        if result.get("score_kind") == SCORE_KIND and self.service.band_result_is_current(run_id, result):
             return
         model = self.service.current_model
         key = (run_id, model["version"] if model else None)
@@ -746,7 +788,10 @@ class SpindleRotationPage(QScrollArea):
     def _show_result(self, result, current_thresholds=False):
         if not current_thresholds:
             self.selection_timer.stop()
+        previous_id = (self.result or {}).get("id")
         result = self.service.display_result(result, current_settings=current_thresholds)
+        if (result or {}).get("id") != previous_id:
+            self.band_focus = None
         metrics = self.service.result_metric_settings(result) if result else self.service.metric_settings
         old_compatibility = bool(result and result.get("score_kind") == "normal_compatibility_v1")
         normal_floor = 1.0 if old_compatibility else NORMAL_SCORE_FLOOR
@@ -759,6 +804,8 @@ class SpindleRotationPage(QScrollArea):
             role = {"training": "训练样本回评，不能作为独立验证", "calibration": "校准样本回评，不能作为独立验证",
                     "independent": "未参与此模型建模"}[result["role"]]
             self.result_context.setText(f"{mode} · {self._model_name(result['model_version'])} · {role}")
+            if result.get("source_type") == "simulation":
+                self.result_context.setText("合成试验 · " + self.result_context.text())
         values = {"analysis": result.get("analysis_score") if result else None,
                   "network": result.get("score") if result else None,
                   "temperature": result.get("temperature_c", [None])[0] if result else None,
@@ -845,6 +892,43 @@ class SpindleRotationPage(QScrollArea):
         else:
             self.current_run_button.setText("选择采集记录")
             self.current_run_button.setToolTip("在样本与模型中选择采集批次与模型版本")
+        self._update_band_panels()
+        self._update_plots()
+
+    def _update_band_panels(self):
+        diagnosis = (self.result or {}).get("band_diagnosis")
+        shown = bool(diagnosis and not self.band_mode_button.isChecked())
+        self.band_mode_button.setVisible(bool(diagnosis))
+        self.band_mode_button.setText("频带诊断" if self.band_mode_button.isChecked() else "详细分析")
+        self.metric_title.setText("频带诊断" if shown else "电流")
+        self.result_values["current"].setVisible(not shown)
+        self.band_value.setVisible(shown)
+        self.metric_note.setText(diagnosis_caption(diagnosis) if shown else "A")
+        self.metric_note.setWordWrap(shown)
+        for stack in self.band_panels.values():
+            stack.setCurrentIndex(int(shown))
+        if shown:
+            self.band_value.setText(diagnosis["title"])
+            color = "error" if diagnosis["status"] in ALARM_STATES else "accent" if diagnosis["status"] == "normal" else "text"
+            self.band_value.setStyleSheet(f"color: {DISPLAY['colors'][color]};")
+            self.band_value.setToolTip(diagnosis["message"])
+            self.plot_titles["energy"].setText("异常频带" if diagnosis["alarm_count"] else "敏感频带")
+            self.plot_titles["distribution"].setText("故障研判")
+            self.band_table.set_result(diagnosis)
+            self.fault_panel.set_result(diagnosis)
+        else:
+            axis = ("前 Y", "前 X", "台 Y")[self.vibration_channel]
+            self.plot_titles["energy"].setText(f"倍频能量占比 · {axis}")
+            self.plot_titles["distribution"].setText("网络辅助评估")
+
+    def _focus_band(self, band):
+        index = ("ACC1", "ACC2", "ACC3").index(band["channel"])
+        self.signal_select.setCurrentIndex(index)
+        self.band_focus = (index, band["low_hz"], band["high_hz"])
+        self._update_plots()
+
+    def _clear_band_focus(self):
+        self.band_focus = None
         self._update_plots()
 
     def _update_plots(self):
@@ -857,8 +941,10 @@ class SpindleRotationPage(QScrollArea):
             self.vibration_channel = channel
         axis = ("前 Y", "前 X", "台 Y")[self.vibration_channel]
         self.plot_titles["spectrum"].setText(f"振动频谱 · {axis}")
-        self.plot_titles["energy"].setText(f"倍频能量占比 · {axis}")
+        if not self.band_panels["energy"].currentIndex():
+            self.plot_titles["energy"].setText(f"倍频能量占比 · {axis}")
         if not self.result:
+            self.full_spectrum_button.hide()
             for plot in self.plots.values():
                 plot.set_data([], "", "")
             return
@@ -875,7 +961,22 @@ class SpindleRotationPage(QScrollArea):
         else:
             self.plots["waveform"].set_data([(r["telemetry"]["time_s"], r["telemetry"]["current_a"], "本次")], "采集时间 / s", "A")
         index = self.vibration_channel
-        self.plots["spectrum"].set_data([(r["spectrum"]["frequency_hz"], r["spectrum"]["amplitude_mm_s"][index], "本次")], "频率 / Hz", CHANNELS[index] + " / mm/s")
+        spectrum = r.get("diagnostic_spectrum", r["spectrum"])
+        frequencies, amplitude = spectrum["frequency_hz"], spectrum["amplitude_mm_s"][index]
+        zoom = self.band_focus is not None and self.band_focus[0] == index
+        self.full_spectrum_button.setVisible(zoom)
+        if zoom:
+            _, low, high = self.band_focus
+            padding = max(8, 2 * (high - low))
+            start, stop = np.searchsorted(frequencies, (low - padding, high + padding))
+            frequencies, amplitude = frequencies[start:stop], amplitude[start:stop]
+            self.plot_titles["spectrum"].setText(f"振动频谱 · {axis} · {low}–{high} Hz")
+        highlights = [(band["low_hz"], band["high_hz"]) for band in (r.get("band_diagnosis") or {}).get("bands", [])
+                      if band["alarm"] and band["channel"] == ("ACC1", "ACC2", "ACC3")[index]]
+        plot = self.plots["spectrum"]
+        plot.set_data([(frequencies, amplitude, "本次")], "频率 / Hz", CHANNELS[index] + " / mm/s",
+                      highlights=highlights)
+        plot.setToolTip("报警频带：" + "、".join(f"{low}–{high} Hz" for low, high in highlights) if highlights else "")
         energy = r["band_energy"]
         if energy.get("basis") != "shaft_order":
             energy = self.order_energy_by_run.get(r["run_id"])
@@ -939,6 +1040,8 @@ class SpindleRotationPage(QScrollArea):
         self.initial_button.setEnabled(not busy and self.service.current_model is None)
         self.train_button.setEnabled(not busy and len(self.service.training_candidates()) >= 5)
         self.evaluate_button.setEnabled(not busy and has_run)
+        selected = self.service.runs.get(self.run_select.currentData(), {})
+        self.band_reference_button.setEnabled(not busy and bool(selected.get("diagnostic_wideband")))
         if busy:
             hint = "正在处理任务，请等待完成后再评估。"
         elif not has_run:
@@ -1051,6 +1154,21 @@ class SpindleRotationPage(QScrollArea):
         if run_id:
             self.model_select.setCurrentIndex(0)
             self._run_task("重新评估", lambda progress: self.service.evaluate(run_id, progress))
+
+    def _build_band_reference(self):
+        run_id = self.run_select.currentData()
+        if run_id is None:
+            return
+
+        def operation(progress):
+            reference = self.service.build_band_reference(run_id, progress)
+            return {"summary": f"频带基线已建立 · {len(reference['run_ids'])} 次独立正常采集"}
+
+        def completed(_):
+            self.auto_evaluation_attempts.clear()
+            self.selection_timer.start(0)
+
+        self._run_task("建立频带基线", operation, completed, status_key="thresholds")
 
     def _save_label(self):
         run_id = self.run_select.currentData()
@@ -1190,7 +1308,8 @@ class SpindleRotationPage(QScrollArea):
         table.setColumnCount(len(columns))
         table.setHorizontalHeaderLabels(columns)
         entries = [entry for entry in reversed(self.service.state["results"])
-                   if not alerts_only or entry["assessment"]["status"] in ("warning", "fault")]
+                   if not alerts_only or entry["assessment"]["status"] in ("warning", "fault")
+                   or entry.get("band_status") in ALARM_STATES]
         table.setRowCount(len(entries))
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for row, result in enumerate(entries):
@@ -1199,8 +1318,11 @@ class SpindleRotationPage(QScrollArea):
                       for key in ("analysis_score", "score")]
             if legacy:
                 scores = ["旧倍率记录", "—" if result.get("score") is None else f"旧：{result['score']:.4g} 倍"]
+            assessment = result["assessment"]["message"]
+            if result.get("band_status") in ALARM_STATES:
+                assessment = result["band_title"] + " · " + assessment
             values = [_local_time(result["captured_at"]), result["run_name"], self._model_name(result["model_version"]),
-                      *scores, result["assessment"]["message"],
+                      *scores, assessment,
                       {"training": "训练回评", "calibration": "校准回评", "independent": "独立于此模型"}[result["role"]]]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1240,13 +1362,15 @@ class SpindlePlot(QWidget):
         self.series = []
         self.xlabel = self.ylabel = ""
         self.bars = None
+        self.highlights = ()
         self.fill = fill
         self.setMinimumHeight(160)
         self.setMinimumWidth(180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def set_data(self, series, xlabel, ylabel, bars=None):
+    def set_data(self, series, xlabel, ylabel, bars=None, *, highlights=()):
         self.series, self.xlabel, self.ylabel, self.bars = series, xlabel, ylabel, bars
+        self.highlights = highlights
         self.update()
 
     def _y_limits(self, ymin, ymax):
@@ -1322,6 +1446,18 @@ class SpindlePlot(QWidget):
         painter.drawLine(rect.bottomLeft(), rect.bottomRight())
         painter.save()
         painter.setClipRect(rect.adjusted(-1, -1, 1, 1))
+        alarm_color = QColor(colors["error"])
+        shade = QColor(alarm_color)
+        shade.setAlpha(34)
+        alarm_rects = []
+        for low, high in self.highlights:
+            if high >= xmin and low <= xmax:
+                left = point(max(low, xmin), ymin).x()
+                right = point(min(high, xmax), ymin).x()
+                band = QRectF(left, rect.top(), max(1, right - left), rect.height())
+                alarm_rects.append(band)
+                painter.fillRect(band, shade)
+                painter.fillRect(QRectF(band.center().x() - 1.5, band.top(), 3, 6), alarm_color)
         for number, (xs, ys, _) in enumerate(self.series):
             color = series_colors[number % 2]
             painter.setPen(QPen(color, max(1.2, height / 10)))
@@ -1357,6 +1493,12 @@ class SpindlePlot(QWidget):
                 painter.fillPath(area, fill)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
+            for band in alarm_rects:
+                painter.save()
+                painter.setClipRect(band.adjusted(-.5, 0, .5, 0), Qt.ClipOperation.IntersectClip)
+                painter.setPen(QPen(alarm_color, max(1.5, height / 9)))
+                painter.drawPath(path)
+                painter.restore()
         painter.restore()
         painter.setPen(QColor(colors["inactive"]))
         if self.bars:

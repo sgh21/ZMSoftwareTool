@@ -35,6 +35,7 @@ def load_helpers(research):
 
 def prepare_august_run(run, destination, helpers):
     from core.algorithms.spindle_monitoring import acceleration_to_velocity
+    from core.services.spindle_band_analysis import create_wideband_dataset
 
     if destination.exists():
         return destination
@@ -74,6 +75,7 @@ def prepare_august_run(run, destination, helpers):
             "preprocessing_id": "velocity_2048_10_900_v1",
         })
         windows = helpers.initialize_window_group(h5, "windows_10s", len(selected), 10)
+        diagnostic_velocity = create_wideband_dataset(windows, len(selected))
         for index, row in enumerate(selected):
             source = run / "acceleration_25600Hz_256000samples" / row.data_file
             raw = helpers.load_npz_xz(source)
@@ -85,6 +87,7 @@ def prepare_august_run(run, destination, helpers):
                 values.append(value)
                 masks.append(mask)
             windows["velocity"][index] = velocity
+            diagnostic_velocity[index] = acceleration_to_velocity(raw["data"], wideband=True)
             windows["temperature"][index] = values
             windows["temperature_valid"][index] = masks
             windows["sample_valid"][index] = bool(np.isfinite(velocity).all() and np.all(masks))
@@ -182,6 +185,7 @@ def select_raw_segments(run, telemetry):
 
 def convert_raw_sample(run, source, h5_path, helpers):
     from core.algorithms.spindle_monitoring import acceleration_to_velocity
+    from core.services.spindle_band_analysis import create_wideband_dataset
 
     telemetry = pd.read_csv(run / "spindle_telemetry.csv")
     selected, excluded, rule = select_raw_segments(run, telemetry)
@@ -204,11 +208,13 @@ def convert_raw_sample(run, source, h5_path, helpers):
         expected = item["start_time_s"] + np.arange(256000) / 25600
         if not np.allclose(raw["time_s"], expected, rtol=0, atol=1e-8):
             raise ValueError(f"Raw acceleration time axis mismatch: {path}")
-        velocity = acceleration_to_velocity(np.asarray(raw["data"])[order])
+        acceleration = np.asarray(raw["data"])[order]
+        velocity = acceleration_to_velocity(acceleration)
+        diagnostic_velocity = acceleration_to_velocity(acceleration, wideband=True)
         target_time = item["start_time_s"] + np.arange(100) / 10
         values, masks = zip(*(helpers.align_temperature(times, samples, target_time)
                               for times, samples, _ in temperatures))
-        return item, velocity, np.asarray(values), np.asarray(masks)
+        return item, velocity, diagnostic_velocity, np.asarray(values), np.asarray(masks)
 
     if not selected:
         raise ValueError(f"No complete stable segments: {run.name}")
@@ -233,9 +239,11 @@ def convert_raw_sample(run, source, h5_path, helpers):
             "missing_temperature_policy": "NaN with False mask; retain valid vibration",
         })
         windows = helpers.initialize_window_group(h5, "windows_10s", len(converted), 10)
+        wideband = create_wideband_dataset(windows, len(converted))
         windows["sample_valid"].attrs["meaning"] = "True means vibration is finite and steady telemetry passes"
-        for index, (item, velocity, temperature, mask) in enumerate(converted):
+        for index, (item, velocity, diagnostic_velocity, temperature, mask) in enumerate(converted):
             windows["velocity"][index] = velocity
+            wideband[index] = diagnostic_velocity
             windows["temperature"][index] = temperature
             windows["temperature_valid"][index] = mask
             windows["sample_valid"][index] = True
@@ -243,7 +251,7 @@ def convert_raw_sample(run, source, h5_path, helpers):
             windows["end_time_s"][index] = item["end_time_s"]
             windows["source_segment_index"][index] = item["segment_index"]
         windows["temperature"].attrs["channel_order"] = np.array(["NTC1", "RTD1"], dtype=h5py.string_dtype())
-    temperature_masks = np.asarray([item[3] for item in converted])
+    temperature_masks = np.asarray([item[4] for item in converted])
     report = {
         "run_id": run.name, "source_run_id": source["run_id"], "raw_directory": str(run.resolve()),
         "captured_at": source["created_at_local"], "selection": rule,

@@ -14,8 +14,10 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from core.algorithms import spindle_monitoring as algorithm
+from core.algorithms.spindle_band_diagnosis import BandAnalyzer, fit_simulation_probabilities
 from core.runtime_paths import bundle_root, data_root
 from core.services.position_persistence import read_json, write_document
+from core.services.spindle_band_analysis import band_context, evaluate_bands, normal_windows
 
 
 def _now():
@@ -106,6 +108,7 @@ class SpindleMonitoringService:
         elif isinstance(config, (str, Path)):
             config = read_json(config)
         self.config = deepcopy(config)
+        self.band_analyzer = BandAnalyzer(read_json(bundle_root() / "config/spindle_band_diagnosis.json"))
         self.root = Path(root) if root is not None else data_root() / self.config["storage_root"]
         self.root = self.root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -175,7 +178,72 @@ class SpindleMonitoringService:
 
     def training_candidates(self):
         return [run for run in self.list_runs() if run["training_eligible"]
-                and run["manual_label"] == "healthy"]
+                and run["manual_label"] == "healthy" and run.get("source_type") != "simulation"]
+
+    def band_reference(self, context):
+        return next((reference for reference in reversed(self.state.get("band_references", []))
+                     if reference["context"] == context and reference["version"] == self.band_analyzer.version), None)
+
+    def replay_band_reference(self, recording):
+        if recording.diagnostic_context is not None:
+            return self.band_reference(band_context(recording.diagnostic_context))
+        record = self.runs.get(recording.name)
+        if record is None and recording.run_id:
+            matches = [run for run in self.runs.values() if run.get("source_run_id") == recording.run_id]
+            record = matches[0] if len(matches) == 1 else None
+        return self.band_reference(band_context(record)) if record else None
+
+    def _save_band_reference(self, reference):
+        references = self.state.setdefault("band_references", [])
+        references.append(reference)
+        try:
+            self._save()
+        except Exception:
+            references.pop()
+            raise
+        return reference
+
+    def build_band_reference(self, run_id, progress=None):
+        context = band_context(self.runs[run_id])
+        candidates = [record for record in self.list_runs() if record.get("diagnostic_wideband")
+                      and record["manual_label"] == "healthy" and band_context(record) == context]
+        captures, references = [], []
+        for index, record in enumerate(candidates):
+            if progress:
+                progress(round(85 * index / len(candidates)), f"读取健康采集 {index + 1}/{len(candidates)}")
+            windows = normal_windows(self.root / record["data_file"], self._read_run(record), self.band_analyzer)
+            if len(windows):
+                captures.append(windows)
+                references.append(record["run_id"])
+        reference = self.band_analyzer.fit_reference(captures)
+        reference.update(id=uuid4().hex, context=context, run_ids=references, created_at=_now())
+        return self._save_band_reference(reference)
+
+    def calibrate_simulation_probabilities(self, run_labels):
+        contexts = [band_context(self.runs[run_id]) for run_id in run_labels]
+        if not contexts or contexts[0]["source"] != "simulation" or any(context != contexts[0] for context in contexts):
+            raise ValueError("合成概率校准要求同工况的合成数据")
+        reference = self.band_reference(contexts[0])
+        if reference is None:
+            raise ValueError("请先建立独立的合成健康基线")
+        examples = []
+        for run_id, label in run_labels.items():
+            result = self.ensure_latest_result(run_id)["band_diagnosis"]
+            if run_id in reference["run_ids"] or result["status"] not in ("normal", "untyped", "suspected"):
+                raise ValueError(f"{run_id} 不是独立的有效概率校准采集")
+            examples.append((label, result["scores"]))
+        calibration = fit_simulation_probabilities(examples)
+        return self._save_band_reference({**reference, "id": uuid4().hex, "created_at": _now(),
+                                          "probability_model": calibration,
+                                          "probability_calibration_runs": list(run_labels)})
+
+    def band_result_is_current(self, run_id, result):
+        record = self.runs[run_id]
+        if not record.get("diagnostic_wideband"):
+            return True
+        reference = self.band_reference(band_context(record)) or {}
+        diagnosis = result.get("band_diagnosis")
+        return diagnosis is not None and diagnosis["reference_id"] == reference.get("id")
 
     def _read_run(self, record, root=None):
         root = self.root if root is None else root
@@ -299,8 +367,8 @@ class SpindleMonitoringService:
             raise ValueError("不支持的数据包版本")
         if not manifest.get("package_id") or not manifest.get("captured_date"):
             raise ValueError("数据包缺少 package_id 或 captured_date")
-        if manifest.get("source_type") not in ("historical_replay", "acquisition"):
-            raise ValueError("数据来源必须是 historical_replay 或 acquisition")
+        if manifest.get("source_type") not in ("historical_replay", "acquisition", "simulation"):
+            raise ValueError("数据来源必须是 historical_replay、acquisition 或 simulation")
         preprocessing = manifest.get("preprocessing", {})
         for key, value in self.config["preprocessing"].items():
             if preprocessing.get(key) != value:
@@ -432,6 +500,7 @@ class SpindleMonitoringService:
                 new_runs = [run for run in manifest["runs"] if run["run_id"] not in self.runs]
                 records = []
                 if new_runs:
+                    wideband_runs = set()
                     package_folder = Path("packages") / uuid4().hex
                     self.root.joinpath("packages").mkdir(exist_ok=True)
                     # 先完整读取包内数据，成功后才托管和登记，坏包不会留下半条 run。
@@ -447,7 +516,8 @@ class SpindleMonitoringService:
                                 destination.parent.mkdir(parents=True, exist_ok=True)
                                 with archive.open(member) as source, destination.open("wb") as output:
                                     shutil.copyfileobj(source, output)
-                            self._read_run(entry, staging)
+                            if self._read_run(entry, staging).get("diagnostic_wideband"):
+                                wideband_runs.add(entry["run_id"])
                         shutil.move(str(staging), str(self.root / package_folder))
                     now = _now()
                     for entry in new_runs:
@@ -461,6 +531,7 @@ class SpindleMonitoringService:
                             "purpose": purpose, "manual_label": "unconfirmed", "label_note": "",
                             "label_updated_at": None, "label_history": [],
                             "training_eligible": False,
+                            "diagnostic_wideband": entry["run_id"] in wideband_runs,
                             "preprocessing": deepcopy(manifest["preprocessing"]),
                         })
                         for field in ("data_file", "telemetry_file", "source_metadata_file"):
@@ -527,8 +598,9 @@ class SpindleMonitoringService:
                   "training_eligible": bool(include_in_training and label == "healthy"),
                   "label_updated_at": _now()}
         for run in runs:
-            run.update(update)
-            run["label_history"].append(deepcopy(update))
+            value = {**update, "training_eligible": update["training_eligible"] and run.get("source_type") != "simulation"}
+            run.update(value)
+            run["label_history"].append(value.copy())
         try:
             self._save()
         except Exception:
@@ -702,8 +774,17 @@ class SpindleMonitoringService:
                   "network_alpha": metrics["network"]["alpha"], "vibration_alpha": metrics["vibration"]["alpha"]}
         if model:
             config["normal_reference"] = self._normal_reference(model)
-        result = algorithm.evaluate_run(self._read_run(record), model_path=model_path,
-                                        config=config, progress=progress)
+        run = self._read_run(record)
+        result = algorithm.evaluate_run(run, model_path=model_path, config=config, progress=progress)
+        reference = self.band_reference(band_context(record))
+        if progress and run.get("diagnostic_wideband"):
+            progress(93, "评估宽带敏感频带")
+        diagnosis, spectrum = evaluate_bands(self.root / record["data_file"], run, self.band_analyzer, reference)
+        diagnosis["source_type"] = record["source_type"]
+        diagnosis["catalog_version"] = self.band_analyzer.version
+        result["band_diagnosis"] = diagnosis
+        if spectrum is not None:
+            result["diagnostic_spectrum"] = spectrum
         role = "independent"
         if model and run_id in model["training_run_ids"]:
             role = "training"
@@ -732,6 +813,8 @@ class SpindleMonitoringService:
             "metric_settings",
         )}
         summary["result_file"] = result_path.as_posix()
+        summary["band_status"] = diagnosis["status"]
+        summary["band_title"] = diagnosis["title"]
         self.state["results"].append(summary)
         try:
             self._save()
@@ -757,6 +840,7 @@ class SpindleMonitoringService:
     def ensure_latest_result(self, run_id, progress=None):
         """最新视图补齐缺失或旧算法评价；已有当前相容度直接复用，包括无效状态。"""
         result = self.latest_result(run_id)
-        if result is not None and result.get("score_kind") == algorithm.SCORE_KIND:
+        if (result is not None and result.get("score_kind") == algorithm.SCORE_KIND
+                and self.band_result_is_current(run_id, result)):
             return result
         return self.evaluate(run_id, progress=progress, reason="selection_refresh")

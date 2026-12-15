@@ -31,7 +31,7 @@
 | --- | --- | --- |
 | `spectrum.window_s` | 1.0 s | 原始数据分析窗口；25,600 Hz 时为 25,600 个样本，频点间隔 1 Hz |
 | `spectrum.refresh_s` | 0.2 s | 5 Hz 频谱更新，默认 80% 窗口重叠 |
-| `spectrum.min_hz/max_hz` | 10 / 900 Hz | 沿用主轴速度分析频带，上限受原始 Nyquist 频率限制 |
+| `spectrum.min_hz/max_hz` | 10 / 2048 Hz | 宽带速度频谱，上限受原始 Nyquist 频率限制 |
 | `telemetry_refresh_ms` | 200 ms | 温度、转速数值和曲线的刷新周期；原始采样时间保留 |
 
 频谱直接使用后台读取的原始三路加速度 g，不使用时域绘图的降采样结果。每窗去均值，乘周期 Hann 窗后做实数 FFT；按窗系数之和校正单边峰值幅值，再用 `9806.65 / (2πf)` 转成速度 mm/s。DC 不参与积分，偶数长度的 Nyquist 点不翻倍。输出是峰值幅值，不是 RMS 或 PSD；1 Hz 是频点间隔，不代表能分开所有相距 1 Hz 的谱峰。周期窗及幅值归一化参照 [SciPy Hann](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.hann.html) 和 [SciPy 频谱分析说明](https://docs.scipy.org/doc/scipy/tutorial/signal.html#spectral-analysis)。
@@ -48,6 +48,10 @@
 | 主轴转速 | `spindle_telemetry.csv` 的 `time_s`、`actual_speed_rpm`、`speed_ok` | 使用实际转速，目标转速及 manifest 静态转速不作替代 |
 
 温度和转速数组在后台一次读取，每次只取回放时钟之前的当前窗口，不重采样、不插值。无效原值和时间缺口用 NaN 断线；读数超过 `max(0.5秒, 3倍正常采样间隔)` 未更新时显示“—”。本次 NTC1 在 1317.4 秒结束，早于振动的 1329.76 秒；RTD1 和转速稍晚于振动结束，只显示当前时钟已经到达的部分。
+
+## 实时频带诊断
+
+原始记录按采集编号关联已导入工况，也可在 `manifest.json` 的 `diagnostic_context` 中声明 `speed_rpm`、`operation`、`condition` 和 `source_type`。同工况基线已建立且有效实测转速稳定后，后台每秒用一个完整频谱窗更新频带诊断。界面在相应通道标红持续报警的窄带，顶部显示类型、报警条数和已校准的概率。升降速或转速缺测时重新积累分析窗。
 
 ## 验证
 

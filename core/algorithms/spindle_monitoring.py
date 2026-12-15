@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import numpy as np
 
+from core.algorithms.spindle_band_diagnosis import WIDEBAND_LIMITS, WIDEBAND_RATE
+
 
 SAMPLE_RATE_HZ = 2048
 CHANNELS = ["ACC1", "ACC2", "ACC3"]
@@ -30,8 +32,8 @@ TRAINING_DEFAULTS = {
 }
 
 
-def acceleration_to_velocity(acceleration_g) -> np.ndarray:
-    """完整 10 秒、25.6 kHz 的加速度 g 转为 2048 Hz、10–900 Hz 速度 mm/s。"""
+def acceleration_to_velocity(acceleration_g, *, wideband=False) -> np.ndarray:
+    """完整 10 秒、25.6 kHz 的加速度 g 转为速度 mm/s。"""
     acceleration = np.asarray(acceleration_g, dtype=np.float64)
     if acceleration.shape != (3, 256000) or not np.isfinite(acceleration).all():
         raise ValueError("加速度必须是有效的三通道完整 10 秒数据 [3, 256000]")
@@ -39,15 +41,17 @@ def acceleration_to_velocity(acceleration_g) -> np.ndarray:
     acceleration -= acceleration.mean(axis=1, keepdims=True)
     frequency = np.fft.rfftfreq(256000, 1 / 25600)
     spectrum = np.fft.rfft(acceleration, axis=1)
-    # 原处理链的积分通带为 10–900 Hz，带外过渡在最终存储带外，不进入输出。
-    selected = (frequency >= 10) & (frequency <= 900)
-    output = np.zeros((3, 10241), dtype=np.complex128)
-    output_frequency = np.fft.rfftfreq(20480, 1 / SAMPLE_RATE_HZ)
-    output_band = (output_frequency >= 10) & (output_frequency <= 900)
+    output_rate = WIDEBAND_RATE if wideband else SAMPLE_RATE_HZ
+    output_count = 10 * output_rate
+    max_frequency = WIDEBAND_LIMITS[1] if wideband else 900
+    selected = (frequency >= 10) & (frequency <= max_frequency)
+    output = np.zeros((3, output_count // 2 + 1), dtype=np.complex128)
+    output_frequency = np.fft.rfftfreq(output_count, 1 / output_rate)
+    output_band = (output_frequency >= 10) & (output_frequency <= max_frequency)
     output[:, output_band] = (
-        spectrum[:, selected] / (2j * np.pi * frequency[selected]) * (20480 / 256000)
+        spectrum[:, selected] / (2j * np.pi * frequency[selected]) * (output_count / 256000)
     )
-    velocity = np.fft.irfft(output, n=20480, axis=1)
+    velocity = np.fft.irfft(output, n=output_count, axis=1)
     velocity -= velocity.mean(axis=1, keepdims=True)
     return velocity.astype(np.float32)
 
@@ -84,6 +88,13 @@ def read_run(h5_path, telemetry_path=None) -> dict:
             raise ValueError("H5 没有完整的三通道 10 秒速度窗口")
         if not np.isfinite(velocity).all():
             raise ValueError("振动数据包含缺失或无效数值")
+        wideband = group.get("diagnostic_velocity")
+        if wideband is not None and (
+            wideband.shape != (len(velocity), 3, 10 * WIDEBAND_RATE)
+            or h5.attrs.get("diagnostic_sample_rate_hz") != WIDEBAND_RATE
+            or not np.array_equal(h5.attrs.get("diagnostic_frequency_band_hz"), WIDEBAND_LIMITS)
+        ):
+            raise ValueError("频带诊断需要逐窗对应的 8192 Hz、10–2048 Hz 三通道宽带速度")
         temperature = np.asarray(group["temperature"], dtype=np.float32)
         temperature_valid = np.asarray(group["temperature_valid"], dtype=bool)
         if temperature.shape != (len(velocity), 2, 100) or temperature_valid.shape != temperature.shape:
@@ -97,6 +108,7 @@ def read_run(h5_path, telemetry_path=None) -> dict:
             "run_date": _text(h5.attrs["run_date"]),
             "target_speed_rpm": float(h5.attrs["target_speed_rpm"]),
             "sample_rate_hz": rate, "velocity": velocity,
+            "diagnostic_wideband": wideband is not None,
             "start_time_s": np.asarray(group["start_time_s"], dtype=float),
             "temperature": temperature, "temperature_valid": temperature_valid,
             "sample_valid": np.asarray(group["sample_valid"], dtype=bool),

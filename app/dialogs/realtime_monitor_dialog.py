@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app.resources import DISPLAY, PROJECT_ROOT, REALTIME_MONITOR, UiScale, fit_dialog, make_button, make_note
+from app.spindle_band_widgets import ALARM_STATES, diagnosis_caption
 from app.tasks import ServiceTask
 from core.algorithms.realtime_spectrum import SpectrumSettings
 from core.algorithms.realtime_vibration import PlotBuffer
@@ -163,7 +164,7 @@ class RealtimeVibrationPlot(QWidget):
 
 
 class RealtimeMonitorDialog(QDialog):
-    def __init__(self, parent):
+    def __init__(self, parent, *, band_analyzer=None, band_reference_for=None):
         super().__init__(parent)
         self.setWindowTitle("实时监测")
         self.setObjectName("RealtimeMonitorDialog")
@@ -184,6 +185,12 @@ class RealtimeMonitorDialog(QDialog):
         self.spectrum_settings = SpectrumSettings(**REALTIME_MONITOR["spectrum"])
         self.telemetry_refresh_s = REALTIME_MONITOR["telemetry_refresh_ms"] / 1000
         self.latest_spectrum = None
+        self.band_analyzer = band_analyzer
+        self.band_reference_for = band_reference_for
+        self.latest_diagnosis = None
+        self.alarm_regions = {}
+        self.alarm_curves = {}
+        self.alarm_ranges = {}
         self.spectrum_limits = {}
         self.last_telemetry_time = -np.inf
         self.replay_timer = QTimer(self)
@@ -227,6 +234,9 @@ class RealtimeMonitorDialog(QDialog):
         self.replay_status = make_note("数据状态：尚未接入")
         heading.addWidget(self.replay_status)
         body.addLayout(heading)
+        self.band_status = make_note("频带诊断 · 等待采集")
+        self.band_status.setVisible(band_analyzer is not None)
+        body.addWidget(self.band_status)
 
         self.plot_scroll = QScrollArea()
         self.plot_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -437,8 +447,10 @@ class RealtimeMonitorDialog(QDialog):
     def _recording_ready(self, recording):
         self.load_task = None
         self.recording = recording
+        reference = self.band_reference_for(recording) if self.band_reference_for else None
         try:
-            self.replay = VibrationReplay(recording, self.spectrum_settings)
+            self.replay = VibrationReplay(recording, self.spectrum_settings, band_analyzer=self.band_analyzer,
+                                          band_reference=reference)
         except ValueError as error:
             self._replay_failed(str(error))
             return
@@ -462,6 +474,11 @@ class RealtimeMonitorDialog(QDialog):
             message.show()
             message.raise_()
         self.frequency_axis.set_range(float(frequency[0]), float(frequency[-1]), "f/Hz")
+        if self.band_analyzer is not None:
+            available = self.replay.band_monitor is not None
+            self.band_status.setText("频带诊断 · 等待完整窗口" if available else
+                                     "频带诊断 · 频谱范围或采样窗口不匹配" if reference else
+                                     "频带诊断 · 待匹配同工况健康基线")
         self._configure_telemetry()
         self._set_plot_window()
         self.replay.start()
@@ -559,13 +576,60 @@ class RealtimeMonitorDialog(QDialog):
             if not plot.isVisible():
                 continue
             amplitude = self.latest_spectrum.amplitude_mm_s[channel]
-            self.spectrum_curves[key].setData(self.replay.spectrum.frequency_hz, amplitude)
+            frequency = self.replay.spectrum.frequency_hz
+            self.spectrum_curves[key].setData(frequency, amplitude)
+            if key in self.alarm_curves:
+                marked = np.zeros(frequency.size, dtype=bool)
+                for low, high in self.alarm_ranges[key]:
+                    marked |= (frequency >= low) & (frequency < high)
+                self.alarm_curves[key].setData(frequency, np.where(marked, amplitude, np.nan), connect="finite")
             peak = float(amplitude.max())
             if key not in self.spectrum_limits or peak > self.spectrum_limits[key]:
                 # 仅峰值越界时扩大，避免逐帧自动缩放；新记录重新确定范围。
                 self.spectrum_limits[key] = max(peak * 1.2, .001)
                 plot.setYRange(0, self.spectrum_limits[key], padding=0)
             self.plot_messages[self.plot_frames[f"{key}_spectrum"]].hide()
+
+    def _show_diagnosis(self, result):
+        self.latest_diagnosis = result
+        ranges = {key: [(band["low_hz"], band["high_hz"]) for band in (result or {}).get("bands", [])
+                        if band["alarm"] and band["channel"].lower() == key]
+                  for key in self.spectrum_plots}
+        color = DISPLAY["colors"]["error"]
+        for key, intervals in ranges.items():
+            if intervals == self.alarm_ranges.get(key, []):
+                continue
+            plot = self.spectrum_plots[key]
+            for marker in self.alarm_regions.pop(key, []):
+                plot.removeItem(marker)
+            curve = self.alarm_curves.pop(key, None)
+            if curve is not None:
+                plot.removeItem(curve)
+            if intervals:
+                alarm_brush = QColor(color)
+                alarm_brush.setAlpha(48)
+                regions = [pg.LinearRegionItem(interval, movable=False, brush=pg.mkBrush(alarm_brush),
+                                               pen=pg.mkPen(color)) for interval in intervals]
+                for region in regions:
+                    region.setZValue(-1)
+                    plot.addItem(region, ignoreBounds=True)
+                self.alarm_regions[key] = regions
+                curve = pg.PlotCurveItem(pen=pg.mkPen(color, width=2))
+                plot.addItem(curve, ignoreBounds=True)
+                self.alarm_curves[key] = curve
+        self.alarm_ranges = ranges
+        if result is None:
+            self.band_status.setText("频带诊断 · 等待采集")
+            self.band_status.setStyleSheet("")
+            return
+        details = diagnosis_caption(result)
+        if result.get("probabilities") is not None:
+            chosen = result["fault"] or "normal"
+            details += f" · 合成概率 {result['probabilities'][chosen]:.2%}"
+        if details == result["title"]:
+            details = ""
+        self.band_status.setText("频带诊断 · " + result["title"] + (" · " + details if details else ""))
+        self.band_status.setStyleSheet(f"color: {color};" if result["status"] in ALARM_STATES else "")
 
     def replay_elapsed_s(self):
         return self.elapsed_before_pause + (perf_counter() - self.play_started if self.replay_state == "playing" else 0.0)
@@ -579,15 +643,20 @@ class RealtimeMonitorDialog(QDialog):
             self._replay_failed(str(error))
             return
         spectrum = None
+        diagnosis = None
         for chunk in chunks:
             for channel, (key, _) in enumerate(CHANNELS[:3]):
                 self.wave_plots[key].append(chunk.values, channel)
             if chunk.spectrum is not None:
                 spectrum = chunk.spectrum
+            if chunk.diagnosis is not None:
+                diagnosis = chunk.diagnosis
         if chunks:
             for plot in self.wave_plots.values():
                 if plot.isVisible():
                     plot.refresh()
+        if diagnosis is not None:
+            self._show_diagnosis(diagnosis)
         if spectrum is not None:
             self.latest_spectrum = spectrum
             self._refresh_spectrum()
@@ -615,6 +684,7 @@ class RealtimeMonitorDialog(QDialog):
         self.simulate_button.setText("模拟采集")
         self.stop_button.setEnabled(False)
         self.replay_status.setText("模拟采集已停止")
+        self._show_diagnosis(None)
 
     def shutdown(self):
         self._stop_replay()

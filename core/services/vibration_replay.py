@@ -17,6 +17,7 @@ import numpy as np
 
 from core.algorithms.realtime_vibration import MAX_PLOT_POINTS, StreamingAntiAliasResampler
 from core.algorithms.realtime_spectrum import SpectrumFrame, SpectrumSettings, StreamingVelocitySpectrum
+from core.algorithms.spindle_band_diagnosis import steady_speed
 from core.services.realtime_telemetry import TelemetrySeries, load_realtime_telemetry
 
 
@@ -47,6 +48,8 @@ class VibrationRecording:
     initial_values: tuple[float, ...]
     peak_ranges: dict[float, list[tuple[float, float]]]
     telemetry: dict[str, TelemetrySeries] = field(default_factory=dict)
+    run_id: str | None = None
+    diagnostic_context: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class ReplayChunk:
     end_sample: int
     values: dict[float, np.ndarray]
     spectrum: SpectrumFrame | None = None
+    diagnosis: dict | None = None
 
 
 def _resamplers(sample_rate: float, initial_values=None) -> dict[float, list[StreamingAntiAliasResampler]]:
@@ -182,15 +186,24 @@ def load_vibration_recording(folder: str | Path,
                               tuple(segments), ranges,
                               {window: bank[0].output_sample_rate_hz for window, bank in banks.items()},
                               {window: bank[0].passband_hz for window, bank in banks.items()}, initial_values, peak_ranges,
-                              load_realtime_telemetry(folder, manifest))
+                              load_realtime_telemetry(folder, manifest), manifest.get("run_id"),
+                              manifest.get("diagnostic_context"))
 
 
 class VibrationReplay:
     """后台按原频率处理，只向界面交付真实时间已经到达的样本。"""
 
-    def __init__(self, recording: VibrationRecording, spectrum_settings: SpectrumSettings = SpectrumSettings()):
+    def __init__(self, recording: VibrationRecording, spectrum_settings: SpectrumSettings = SpectrumSettings(),
+                 *, band_analyzer=None, band_reference=None):
         self.recording = recording
         self.spectrum = StreamingVelocitySpectrum(recording.sample_rate_hz, spectrum_settings)
+        self.band_analyzer = band_analyzer
+        self.band_monitor = None
+        self.last_diagnostic_second = 0
+        if (band_reference is not None and spectrum_settings.window_s == 1
+                and self.spectrum.frequency_hz[0] <= min(item[1] for item in band_analyzer.peak_ranges)
+                and self.spectrum.frequency_hz[-1] >= max(item[2] for item in band_analyzer.peak_ranges)):
+            self.band_monitor = band_analyzer.monitor(band_reference)
         self.samples_consumed = 0
         self.error: Exception | None = None
         self.chunk_samples = max(1, round(recording.sample_rate_hz * 0.02))
@@ -227,7 +240,8 @@ class VibrationReplay:
                                                for channel, resampler in enumerate(bank)])
                               for window, bank in banks.items()}
                     end_sample += raw.shape[1]
-                    chunk = ReplayChunk(raw.shape[1], end_sample, values, self.spectrum.process(raw))
+                    spectrum = self.spectrum.process(raw)
+                    chunk = ReplayChunk(raw.shape[1], end_sample, values, spectrum, self._diagnosis(spectrum))
                     while not self._stop.is_set():
                         try:
                             self._queue.put(chunk, timeout=0.05)
@@ -238,6 +252,23 @@ class VibrationReplay:
             self.error = error
         finally:
             self._done.set()
+
+    def _diagnosis(self, spectrum):
+        if self.band_monitor is None or spectrum is None:
+            return None
+        seconds = spectrum.end_sample / self.recording.sample_rate_hz
+        second = round(seconds)
+        # 频谱绘制保持原刷新节拍，诊断使用相邻的完整一秒帧。
+        if second <= self.last_diagnostic_second or abs(seconds - second) > .005:
+            return None
+        self.last_diagnostic_second = second
+        end_s = self.recording.segments[0].time_start_s + seconds
+        speed = self.recording.telemetry.get("speed")
+        settings = self.band_analyzer.settings
+        stable = speed is not None and steady_speed(speed.time_s, speed.values, end_s, settings["target_rpm"],
+                                                    settings["speed_tolerance_rpm"], speed.stale_after_s)
+        features = self.band_analyzer.extract(self.spectrum.frequency_hz, spectrum.amplitude_mm_s)
+        return self.band_monitor.push(end_s, features, stable)
 
     def poll(self, elapsed_s: float) -> list[ReplayChunk]:
         if self.error is not None:
